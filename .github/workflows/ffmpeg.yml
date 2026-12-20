@@ -1,14 +1,17 @@
-# FFmpeg per DF IPTV: solo l'audio Dolby (AC3 ed E-AC3), licenza LGPL.
+# FFmpeg per DF IPTV: l'audio Dolby (AC3 ed E-AC3) e il video MPEG-2,
+# licenza LGPL.
 #
 # Costruisce, per i quattro tipi di chip di Android, le librerie di FFmpeg
-# (libavutil, libswresample, libavcodec) e il ponte di Media3 che le collega
-# al player (libffmpegJNI). Le librerie restano file separati: chiunque puo'
-# sostituirle con una sua versione di FFmpeg, come chiede la LGPL.
+# (libavutil, libswresample, libavcodec, libavfilter) e i due ponti che le
+# collegano al player: quello dell'audio di Media3 (libffmpegJNI) e quello del
+# video di DF IPTV (libdfvideo, il file ponte_video.c di questo progetto).
+# Le librerie restano file separati: chiunque puo' sostituirle con una sua
+# versione di FFmpeg, come chiede la LGPL.
 #
-# Si lancia a mano: Actions > FFmpeg audio per DF IPTV > Run workflow.
+# Si lancia a mano: Actions > FFmpeg audio e video per DF IPTV > Run workflow.
 # I file finiti escono in una Release, insieme al sorgente esatto di FFmpeg
-# usato e al sorgente del ponte.
-name: FFmpeg audio per DF IPTV
+# usato e ai sorgenti dei due ponti.
+name: FFmpeg audio e video per DF IPTV
 
 on:
   workflow_dispatch:
@@ -27,13 +30,20 @@ jobs:
       FFMPEG_COMMIT: c41ff724ede7da657762d61097e26fac296c53bf
       MEDIA3_TAG: "1.11.0"
       PONTE_SHA256: cebafb59c70cd7082d40a94d33680f8627547994758fbd8551ab4b3434d4088c
+      # Il ponte del video, ponte_video.c in questo progetto, com'e' stato
+      # provato: un file cambiato anche di un byte ferma tutto.
+      PONTE_VIDEO_SHA256: 5e973d1f4d308086835d49e46051a61d1b94d4a507f19b5cccde7218662dfab0
       # L'NDK r26b e' quello su cui Google ha provato il modulo FFmpeg.
       NDK_VERSIONE: "26.1.10909125"
       # Non oltre la minSdk dell'app (23).
       API: "23"
-      # Solo cio' che i chip spesso non hanno. Il DTS (dca) entra solo dopo
-      # aver controllato i brevetti.
-      DECODER: "ac3 eac3"
+      # Solo cio' che i chip spesso non hanno. L'MPEG-2 video: i suoi
+      # brevetti sono scaduti. Il DTS (dca), l'HEVC e l'H.264 entrano solo
+      # dopo aver sentito il legale.
+      DECODER: "ac3 eac3 mpeg2video"
+      # Solo il filtro che toglie le righe a pettine dei video interlacciati
+      # (LGPL, come il resto). Entrata e uscita del filtro ci sono sempre.
+      FILTRI: "bwdif"
     steps:
       - name: NDK di Google
         run: |
@@ -48,6 +58,8 @@ jobs:
           test "$(git -C ffmpeg rev-parse HEAD)" = "$FFMPEG_COMMIT"
           curl -fsSL -o ffmpeg_jni.cc "https://raw.githubusercontent.com/androidx/media/$MEDIA3_TAG/libraries/decoder_ffmpeg/src/main/jni/ffmpeg_jni.cc"
           echo "$PONTE_SHA256  ffmpeg_jni.cc" | sha256sum -c -
+          curl -fsSL -o ponte_video.c "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/ponte_video.c"
+          echo "$PONTE_VIDEO_SHA256  ponte_video.c" | sha256sum -c -
 
       - name: Costruisci
         run: |
@@ -60,9 +72,10 @@ jobs:
           COMUNI="--target-os=android --enable-shared --disable-static --enable-pic
             --disable-doc --disable-programs --disable-everything --disable-autodetect
             --disable-avdevice --disable-avformat --disable-swscale --disable-postproc
-            --disable-avfilter --disable-symver --enable-swresample --disable-v4l2-m2m
+            --disable-symver --enable-swresample --disable-v4l2-m2m
             --disable-vulkan --extra-ldexeflags=-pie"
           for d in $DECODER; do COMUNI="$COMUNI --enable-decoder=$d"; done
+          for f in $FILTRI; do COMUNI="$COMUNI --enable-filter=$f"; done
 
           # Ogni libreria finita si controlla prima di uscire.
           controlla() {
@@ -78,7 +91,7 @@ jobs:
             # Solo le librerie di Android e quelle di FFmpeg.
             for n in $(sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' <<< "$dinamica"); do
               case "$n" in
-                libavcodec.so|libavutil.so|libswresample.so|libc.so|libm.so|libdl.so|liblog.so|libandroid.so) ;;
+                libavcodec.so|libavutil.so|libswresample.so|libavfilter.so|libc.so|libm.so|libdl.so|liblog.so|libandroid.so) ;;
                 *) echo "libreria non prevista in $nome: $n"; exit 1 ;;
               esac
             done
@@ -93,9 +106,14 @@ jobs:
               ./configure --prefix="$pre" --cross-prefix="$TC/$triplo$API-" \
                 --nm="$TC/llvm-nm" --ar="$TC/llvm-ar" --ranlib="$TC/llvm-ranlib" \
                 --strip="$TC/llvm-strip" $COMUNI "$@" > /dev/null
-              # Solo LGPL, e solo i decoder chiesti.
+              # Solo LGPL, e solo i decoder e i filtri chiesti.
               grep -q '^#define FFMPEG_LICENSE "LGPL version 2.1 or later"$' config.h
               test "$(grep -c '_DECODER 1$' config_components.h)" = "$(wc -w <<< "$DECODER")"
+              test "$(grep -c '_FILTER 1$' config_components.h)" = "$(wc -w <<< "$FILTRI")"
+              for d in $DECODER; do grep -q "^#define CONFIG_${d^^}_DECODER 1$" config_components.h; done
+              for f in $FILTRI; do grep -q "^#define CONFIG_${f^^}_FILTER 1$" config_components.h; done
+              # Il decoder MPEG-2 divide il lavoro fra piu' fili.
+              grep -q '^#define HAVE_PTHREADS 1$' config.h
               make -j"$(nproc)" > /dev/null
               make install-libs install-headers > /dev/null
               make distclean > /dev/null
@@ -110,7 +128,15 @@ jobs:
               -Wl,-soname,libffmpegJNI.so -Wl,--no-undefined $PAGINA $extra \
               -o "$pre/lib/libffmpegJNI.so"
             test "$("$TC/llvm-nm" -D --defined-only "$pre/lib/libffmpegJNI.so" | grep -c ' T Java_androidx_media3_decoder_ffmpeg_')" = 9
-            for lib in libavutil libswresample libavcodec libffmpegJNI; do
+            # Il ponte del video: C, solo libavcodec, libavfilter, libavutil
+            # e la finestra di Android (libandroid).
+            "$TC/$triplo$API-clang" -std=c11 -O2 -fPIC -shared -Wall \
+              -I"$pre/include" ponte_video.c -L"$pre/lib" \
+              -lavfilter -lavcodec -lavutil -landroid \
+              -Wl,-soname,libdfvideo.so -Wl,--no-undefined $PAGINA \
+              -o "$pre/lib/libdfvideo.so"
+            test "$("$TC/llvm-nm" -D --defined-only "$pre/lib/libdfvideo.so" | grep -c ' T Java_com_dfiptv_app_player_PonteVideo_')" = 11
+            for lib in libavutil libswresample libavcodec libavfilter libffmpegJNI libdfvideo; do
               f="$pre/lib/$lib.so"
               "$TC/llvm-strip" --strip-unneeded "$f"
               controlla "$f" "$lib.so"
@@ -131,6 +157,7 @@ jobs:
           # I sorgenti esatti, per la LGPL.
           git -C ffmpeg archive --format=tar --prefix="ffmpeg-$FFMPEG_TAG/" HEAD | xz -9 > "rilascio/sorgente_ffmpeg_$FFMPEG_TAG.tar.xz"
           cp ffmpeg_jni.cc "rilascio/sorgente_ponte_media3_$MEDIA3_TAG.cc"
+          cp ponte_video.c rilascio/sorgente_ponte_video.c
           ( cd rilascio && md5sum -- *.so > md5.txt )
           ls -l rilascio
           cat rilascio/md5.txt
@@ -139,7 +166,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "audio-$GITHUB_RUN_NUMBER" rilascio/* \
+          gh release create "video-$GITHUB_RUN_NUMBER" rilascio/* \
             --repo "$GITHUB_REPOSITORY" \
-            --title "FFmpeg $FFMPEG_TAG, audio AC3 ed E-AC3, per Media3 $MEDIA3_TAG" \
-            --notes "FFmpeg $FFMPEG_TAG (https://ffmpeg.org), licenza LGPL 2.1 o successiva, costruito senza --enable-gpl, coi soli decoder: $DECODER. Il sorgente esatto e' sorgente_ffmpeg_$FFMPEG_TAG.tar.xz; la ricetta e' .github/workflows/ffmpeg.yml di questo progetto. Il ponte (libffmpegJNI) e' di Media3 $MEDIA3_TAG, licenza Apache 2.0. NDK $NDK_VERSIONE, API $API."
+            --title "FFmpeg $FFMPEG_TAG, audio AC3 ed E-AC3 e video MPEG-2, per Media3 $MEDIA3_TAG" \
+            --notes "FFmpeg $FFMPEG_TAG (https://ffmpeg.org), licenza LGPL 2.1 o successiva, costruito senza --enable-gpl, coi soli decoder: $DECODER, e il solo filtro: $FILTRI. Il sorgente esatto e' sorgente_ffmpeg_$FFMPEG_TAG.tar.xz; la ricetta e' .github/workflows/ffmpeg.yml di questo progetto. Il ponte dell'audio (libffmpegJNI) e' di Media3 $MEDIA3_TAG, licenza Apache 2.0. Il ponte del video (libdfvideo) e' di DF IPTV: il sorgente e' sorgente_ponte_video.c. NDK $NDK_VERSIONE, API $API."
