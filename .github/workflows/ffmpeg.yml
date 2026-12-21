@@ -32,7 +32,7 @@ jobs:
       PONTE_SHA256: cebafb59c70cd7082d40a94d33680f8627547994758fbd8551ab4b3434d4088c
       # Il ponte del video, ponte_video.c in questo progetto, com'e' stato
       # provato: un file cambiato anche di un byte ferma tutto.
-      PONTE_VIDEO_SHA256: 5e973d1f4d308086835d49e46051a61d1b94d4a507f19b5cccde7218662dfab0
+      PONTE_VIDEO_SHA256: ceaca6d6c6264cfce415948069c5eaa71547343b4f113b572d8d770920dc28ba
       # L'NDK r26b e' quello su cui Google ha provato il modulo FFmpeg.
       NDK_VERSIONE: "26.1.10909125"
       # Non oltre la minSdk dell'app (23).
