@@ -22,7 +22,7 @@
  *   disegna(ctx, id, surface)       0 disegnata, 1 senza finestra, <0 errore
  *   lascia(ctx, id)                 l'immagine non serve piu'
  *   svuota(ctx)                     dopo un salto
- *   chiudi(ctx)
+ *   chiudi(ctx)                     sgancia anche la Surface (sgancia, qui sotto)
  * info (8 long): id, tempoUs, larghezza, altezza, interlacciata (1 da quando
  *   il flusso ne ha data una), la proporzione del pixel (num << 32 | den),
  *   passata dal filtro (1/0), riservato.
@@ -33,6 +33,7 @@
 #include <errno.h>
 #include <jni.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,6 +73,57 @@
 #define DISEGNATA 0
 #define SENZA_FINESTRA 1
 
+/* INIZIO SGANCIO
+ * LO SGANCIO DELLA SURFACE. ANativeWindow_lock collega la Surface al
+ * processore (NATIVE_WINDOW_API_CPU, 2) e il collegamento resta finche' la
+ * Surface vive. Chiuso il decoder nostro, il decoder del chip trovava la
+ * Surface ancora presa e non partiva: "connect: already connected (cur=2
+ * req=3)", sull'A10 il 21/12, e cosi' ogni canale dopo l'MPEG-2. Percio'
+ * chi lascia la finestra la sgancia, come fa Android coi suoi decoder
+ * (native_window_api_disconnect di system/window.h). L'NDK non ha una
+ * funzione per farlo: si chiama perform() della finestra, con la struttura
+ * di ANativeWindow copiata da system/window.h e nativebase.h di AOSP, campo
+ * per campo. Quella struttura non cambia: i driver dei produttori sono
+ * compilati con lei. Prima si guarda il segno della finestra ('_wnd'): se
+ * non e' lui, non si chiama niente. */
+typedef void (*FunzioneDellaFinestra)(void);
+typedef struct {
+  int magic;
+  int version;
+  void *reserved[4];
+  FunzioneDellaFinestra incRef;
+  FunzioneDellaFinestra decRef;
+  uint32_t flags;
+  int minSwapInterval;
+  int maxSwapInterval;
+  float xdpi;
+  float ydpi;
+  intptr_t oem[4];
+  FunzioneDellaFinestra setSwapInterval;
+  FunzioneDellaFinestra dequeueBuffer_DEPRECATED;
+  FunzioneDellaFinestra lockBuffer_DEPRECATED;
+  FunzioneDellaFinestra queueBuffer_DEPRECATED;
+  FunzioneDellaFinestra query;
+  int (*perform)(void *finestra, int operazione, ...);
+} FinestraDiAndroid;
+
+/* Dove sta perform(): 152 byte coi chip a 64 bit, 88 con quelli a 32. */
+_Static_assert(offsetof(FinestraDiAndroid, perform) == (sizeof(void *) == 8 ? 152 : 88),
+               "la struttura di ANativeWindow non e' quella di AOSP");
+
+#define SEGNO_FINESTRA (('_' << 24) | ('w' << 16) | ('n' << 8) | 'd')
+#define SGANCIA_DA 14        /* NATIVE_WINDOW_API_DISCONNECT */
+#define DAL_PROCESSORE 2     /* NATIVE_WINDOW_API_CPU */
+
+/* 0 sganciata; sotto zero la risposta di Android (non era collegata, o la
+ * Surface non c'e' piu'); 1 non e' una finestra di Android: non toccata. */
+static int sgancia(void *finestra) {
+  FinestraDiAndroid *f = (FinestraDiAndroid *)finestra;
+  if (f->magic != SEGNO_FINESTRA || f->perform == NULL) return 1;
+  return f->perform(finestra, SGANCIA_DA, DAL_PROCESSORE);
+}
+/* FINE SGANCIO */
+
 typedef struct {
   AVCodecContext *dec;
   AVPacket *pacchetto;
@@ -96,6 +148,7 @@ typedef struct {
   jobject superficie;    /* riferimento globale */
   ANativeWindow *finestra;
   int finestraW, finestraH;
+  int presa;             /* ANativeWindow_lock chiamato: da sganciare lasciandola */
 } Contesto;
 
 static enum AVCodecID codiceDi(jint formato) {
@@ -128,11 +181,16 @@ static void liberaFiltro(Contesto *c) {
   c->fineAlFiltro = 0;
 }
 
+/* Si lascia la finestra: alla chiusura, a una Surface nuova, senza Surface.
+ * Sganciata prima, se il ponte l'ha presa: il prossimo che la vuole (il
+ * decoder del chip) la trova libera. */
 static void liberaFinestra(JNIEnv *env, Contesto *c) {
   if (c->finestra != NULL) {
+    if (c->presa) sgancia(c->finestra);
     ANativeWindow_release(c->finestra);
     c->finestra = NULL;
   }
+  c->presa = 0;
   if (c->superficie != NULL) {
     (*env)->DeleteGlobalRef(env, c->superficie);
     c->superficie = NULL;
@@ -386,6 +444,9 @@ FUNZIONE(jint, disegna, jlong ctx, jint id, jobject superficie) {
     c->finestraH = h;
   }
   ANativeWindow_Buffer b;
+  /* Prima del lock: il collegamento nasce li' dentro e resta anche se poi
+   * il lock non riesce. */
+  c->presa = 1;
   r = ANativeWindow_lock(c->finestra, &b, NULL);
   if (r != 0 || b.bits == NULL) { av_frame_free(&f); return AVERROR(EIO); }
   int hh = h < b.height ? h : b.height;
